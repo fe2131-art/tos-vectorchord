@@ -1,0 +1,213 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # VectorChord 1.1.1 is a PostgreSQL
+    # extension for scalable vector
+    # similarity search (PostgreSQL
+    # 18.3, Debian) in one container
+    # on your TerraMaster NAS. Unlike
+    # plain PostgreSQL it adds the
+    # vector type (pgvector-compatible)
+    # and the vchordrq index with
+    # RaBitQ compression, so a table
+    # can store embeddings and answer
+    # nearest-neighbour queries, e.g.
+    # CREATE TABLE items (id bigserial
+    # PRIMARY KEY, embedding
+    # vector(3)); CREATE INDEX ON
+    # items USING vchordrq (embedding
+    # vector_l2_ops); SELECT * FROM
+    # items ORDER BY embedding <->
+    # '[3,1,2]' LIMIT 5; The vchord
+    # extension is created
+    # automatically on first start
+    # (see entrypoint), so vector
+    # search works right away. This
+    # differs from the earlier
+    # PostgreSQL-extension ports:
+    # Citus adds distributed tables
+    # and Apache AGE adds graph
+    # queries, while this one adds
+    # vector search. Packaged
+    # unmodified from the upstream
+    # project's official Docker Hub
+    # image
+    # tensorchord/vchord-postgres:
+    # pg18-v1.1.1, version-pinned
+    # for amd64 and arm64 (verified
+    # from the Docker Hub API), not
+    # latest. Licence: the upstream
+    # software is dual-licensed
+    # AGPL-3.0 OR Elastic License
+    # v2, and this package is
+    # distributed under AGPL-3.0
+    # (the AGPL-3.0 text is bundled
+    # verbatim as
+    # upstream-LICENSE.txt). The
+    # VectorChord name is not used
+    # to endorse this package.
+    image: tensorchord/vchord-postgres:pg18-v1.1.1
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Two mounts, both under the app
+    # data folder. data/ holds
+    # pgdata/ (the PostgreSQL
+    # cluster) and
+    # postgres-password.txt (the
+    # generated superuser password,
+    # mode 600). initdb/ holds the
+    # one SQL file that creates the
+    # vchord extension; the upstream
+    # entrypoint runs it only when
+    # it first initializes the
+    # cluster, never on restart.
+    # Privacy: all of it lives only
+    # in this folder; deleting the
+    # app data folder deletes it
+    # together. Treat the folder and
+    # its backups as private. Use a
+    # local disk, not an SMB/NFS
+    # share (database locking), and
+    # run only one instance on the
+    # same data folder.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/initdb:/docker-entrypoint-initdb.d
+    # PostgreSQL wire protocol:
+    # psql -h <NAS> -p 19087 -U
+    # postgres (5432 inside the
+    # container, the only published
+    # port). This is a database
+    # port, not a web page.
+    # WARNING: keep port 19087 on a
+    # trusted LAN only, never expose
+    # it directly to the internet
+    # or through port forwarding;
+    # reach it from outside only
+    # through a VPN. Connections
+    # are password-authenticated
+    # (scram-sha-256) with the
+    # generated password above, but
+    # the traffic itself is not
+    # encrypted.
+    ports:
+      - "19087:5432"
+    # No secret is written in this
+    # file. PGDATA is moved under
+    # /data so the cluster and the
+    # generated password file share
+    # the app data folder, and
+    # initdb is told to require
+    # scram-sha-256 password
+    # authentication for host and
+    # local connections instead of
+    # the upstream loopback trust
+    # default.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - PGDATA=/data/pgdata
+      - POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=scram-sha-256
+      - HOME=/data
+    # First start only: if the
+    # cluster does not exist yet
+    # and no password file is
+    # present, generate a random
+    # 40-character password into
+    # /data/postgres-password.txt
+    # (mode 600, via a temporary
+    # file so a failed start cannot
+    # leave an empty one) and hand
+    # it to the upstream entrypoint
+    # through its documented
+    # POSTGRES_PASSWORD_FILE
+    # setting. The password is
+    # never printed to the log. The
+    # init SQL below is written
+    # before the entrypoint runs so
+    # the upstream entrypoint
+    # creates the vchord extension
+    # (with its pgvector dependency)
+    # in the postgres database when
+    # it first initializes the
+    # cluster; on later starts the
+    # file already exists and the
+    # entrypoint does not run init
+    # scripts again, so the
+    # extension is never created
+    # twice. The postgres command
+    # keeps the image's own
+    # shared_preload_libraries
+    # setting (vchord,vector),
+    # which the extension needs.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        if [ ! -f /data/pgdata/PG_VERSION ] && [ ! -s /data/postgres-password.txt ]; then
+          umask 077
+          head -c 400 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 40 > /data/.postgres-password.tmp
+          chmod 600 /data/.postgres-password.tmp
+          mv /data/.postgres-password.tmp /data/postgres-password.txt
+        fi
+        if [ ! -f /docker-entrypoint-initdb.d/001-vchord.sql ]; then
+          cat > /docker-entrypoint-initdb.d/001-vchord.sql <<'SQLEOF'
+        -- Created by the VectorChord TOS package on first start.
+        -- The upstream entrypoint runs this file only when it first
+        -- initializes the cluster. CASCADE also creates the pgvector
+        -- extension (vector type) that vchord depends on.
+        CREATE EXTENSION IF NOT EXISTS vchord CASCADE;
+        SQLEOF
+        fi
+        export POSTGRES_PASSWORD_FILE=/data/postgres-password.txt
+        exec docker-entrypoint.sh postgres -c shared_preload_libraries=vchord,vector
+    # Runs as the unprivileged
+    # postgres user 999:999 from the
+    # first process, the same user
+    # the upstream Debian image
+    # defines; the upstream
+    # entrypoint explicitly
+    # supports being started with
+    # --user, so there is no root
+    # phase and no capability is
+    # requested. The app only
+    # writes its cluster, password
+    # file and init SQL in the app
+    # data folder; the program files
+    # are world-readable and
+    # /var/run/postgresql is
+    # world-writable for the socket.
+    # The app data folder must be
+    # writable by uid 999 and gid
+    # 999. No privileged mode, host
+    # networking or devices are
+    # used.
+    user: "999:999"
+    # Real probe: pg_isready from
+    # the image itself reports
+    # whether the server is
+    # accepting connections on the
+    # container port. It only talks
+    # to 127.0.0.1 inside the
+    # container and needs no
+    # password.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    # Third-party API disclosure:
+    # this package sends no
+    # telemetry and works offline.
+    # It makes no outbound
+    # connections of its own; the
+    # only network traffic is the
+    # PostgreSQL connections you
+    # make to port 19087 yourself.
+
+x-app-meta:
+  web:
+    port: 19087
+    protocol: http
